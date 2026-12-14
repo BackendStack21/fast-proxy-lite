@@ -1,5 +1,6 @@
-/* global describe, it */
 'use strict'
+
+const { describe, it } = require('node:test')
 
 const request = require('supertest')
 let gateway, close, proxy, gHttpServer

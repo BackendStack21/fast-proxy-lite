@@ -6,7 +6,7 @@
   "types": "index.d.ts",
   "scripts": {
     "lint": "npx standard",
-    "test": "nyc mocha test/*.test.js"
+    "test": "node --test --test-concurrency=1 --test-force-exit --test-timeout=30000 --experimental-test-coverage --test-coverage-exclude='test/**' test/*.test.js"
   },
   "repository": {
     "type": "git",
@@ -40,9 +40,7 @@
     "chai": "^4.3.6",
     "follow-redirects": "^1.15.5",
     "http-proxy": "^1.18.1",
-    "mocha": "^10.2.0",
     "nock": "^13.5.0",
-    "nyc": "^15.1.0",
     "pem": "^1.14.6",
     "restana": "^4.9.7",
     "supertest": "^6.3.4"
