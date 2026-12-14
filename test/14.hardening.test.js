@@ -1,5 +1,6 @@
-/* global describe, it, before, after */
 'use strict'
+
+const { describe, it, before, after } = require('node:test')
 
 const { expect } = require('chai')
 const http = require('http')

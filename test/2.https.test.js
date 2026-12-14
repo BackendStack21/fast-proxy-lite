@@ -1,5 +1,6 @@
-/* global describe, it */
 'use strict'
+
+const { describe, it } = require('node:test')
 
 const request = require('supertest')
 const bodyParser = require('body-parser')
@@ -35,7 +36,7 @@ describe('https', () => {
     gHttpServer = await gateway.start(8080)
   })
 
-  it('init & start remote service', (done) => {
+  it('init & start remote service', (t, done) => {
     // init remote service
     pem.createCertificate({
       days: 1,

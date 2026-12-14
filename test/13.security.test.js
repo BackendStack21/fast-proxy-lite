@@ -1,5 +1,6 @@
-/* global describe, it */
 'use strict'
+
+const { describe, it } = require('node:test')
 
 const { expect } = require('chai')
 const net = require('net')
@@ -80,7 +81,7 @@ describe('Security: SSRF end-to-end proxy', () => {
     await service.start(3000)
   })
 
-  it('should block SSRF via absolute-form request', (done) => {
+  it('should block SSRF via absolute-form request', (t, done) => {
     // Use raw http.createServer instead of restana because
     // restana routes cannot match absolute-form req.url values.
     const fastProxy = require('../index')({ base: 'http://127.0.0.1:3000' })

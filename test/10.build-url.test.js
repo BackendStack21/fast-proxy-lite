@@ -1,5 +1,6 @@
-/* global describe, it */
 'use strict'
+
+const { describe, it } = require('node:test')
 
 const expect = require('chai').expect
 const { buildURL } = require('./../lib/utils')
