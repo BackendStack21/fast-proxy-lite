@@ -14,7 +14,8 @@ const {
   isEmptyPlainObject,
   toFormUrlEncoded,
   buildURL,
-  populateHeaders
+  populateHeaders,
+  enforceFraming
 } = require('./lib/utils')
 
 const { createError } = buildRequest
@@ -45,6 +46,7 @@ function fastProxy (opts = {}) {
         // nobody is waiting for a response, e.g: the client went away while
         // asynchronous middlewares were running. The 'close' event was
         // already emitted, the remote request could not be aborted later on.
+        destroyCustomBody(req)
         onClientConnectionTerminated(res, createError('Client connection terminated', 'ECONNRESET'))
 
         return
@@ -53,7 +55,7 @@ function fastProxy (opts = {}) {
       const method = req.method
       if (method === 'CONNECT') {
         // tunnels are not supported
-        sendError(res, 405, 'Method Not Allowed')
+        rejectRequest(req, res, 405, 'Method Not Allowed')
 
         return
       }
@@ -61,7 +63,7 @@ function fastProxy (opts = {}) {
         // Methods are case-sensitive, but http clients send them in upper case.
         // HTTP/2 servers do accept "delete" as a method name: forwarding it as
         // "DELETE" would bypass any method based access control.
-        sendError(res, 400, 'Bad Request')
+        rejectRequest(req, res, 400, 'Bad Request')
 
         return
       }
@@ -72,7 +74,7 @@ function fastProxy (opts = {}) {
           ? getReqUrl(source || req.url, cache, opts.base, getCachePrefix(opts.base))
           : getReqUrl(source || req.url, cache, base, baseCachePrefix)
       } catch (err) {
-        sendError(res, 400, 'Bad Request')
+        rejectRequest(req, res, 400, 'Bad Request')
 
         return
       }
@@ -88,8 +90,7 @@ function fastProxy (opts = {}) {
       if (!host) {
         // https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Host
         // @TODO: Should add performance-aware host header value validation(regex-based) as a further step?
-        res.statusCode = 400
-        res.end()
+        rejectRequest(req, res, 400)
 
         return
       }
@@ -126,6 +127,14 @@ function fastProxy (opts = {}) {
         }
 
         if (body instanceof Stream) {
+          if (body.destroyed && (body !== req || req.readableEnded !== true)) {
+            // e.g: a decompression stream that already failed. It will not emit
+            // any further event, the remote request would never be completed.
+            sendError(res, 400, 'Bad Request')
+
+            return
+          }
+
           // The framing of the remote request is explicitly defined here, it
           // must never be left to the http client defaults: a body written to
           // a request with neither "content-length" nor "transfer-encoding"
@@ -158,14 +167,16 @@ function fastProxy (opts = {}) {
         }
       }
 
-      headers = rewriteRequestHeaders(req, headers) || headers
-      if (headers['transfer-encoding'] !== undefined) {
-        // both headers must never be sent, "transfer-encoding" takes precedence
-        if (headers['content-length'] !== undefined) {
-          delete headers['content-length']
-        }
-      } else if (streaming && !hasFramingHeaders(headers)) {
-        headers['transfer-encoding'] = 'chunked'
+      if (rewriteRequestHeaders !== rewriteRequestHeadersNoOp) {
+        // Hooks commonly merge "req.headers" back, a stale framing header would
+        // desynchronize the remote connection: the next request sent through it,
+        // most likely from another client, would be parsed as payload.
+        const contentLength = headers['content-length'] // the hook can alter it
+        headers = enforceFraming(
+          rewriteRequestHeaders(req, headers) || headers,
+          streaming,
+          contentLength
+        )
       }
 
       const reqParams = {
@@ -277,7 +288,7 @@ function fastProxy (opts = {}) {
         // the request can't be represented to the remote server:
         // invalid header name/value, invalid path characters...
         settled = true
-        sendError(res, 400, 'Bad Request')
+        rejectRequest(req, res, 400, 'Bad Request')
 
         return
       }
@@ -364,24 +375,6 @@ function resetHttp2StreamOnFailure (stream, res) {
   stream.once('error', reset)
 }
 
-function hasFramingHeaders (headers) {
-  if (headers['content-length'] !== undefined || headers['transfer-encoding'] !== undefined) {
-    return true
-  }
-
-  // slow path: header names in a different case
-  const keys = Object.keys(headers)
-  let name
-  for (let i = 0; i < keys.length; i++) {
-    name = keys[i].toLowerCase()
-    if (name === 'content-length' || name === 'transfer-encoding') {
-      return true
-    }
-  }
-
-  return false
-}
-
 function isClientGone (res) {
   return !res.socket || res.socket.destroyed || res.writableEnded
 }
@@ -401,6 +394,22 @@ function sendError (res, statusCode, message) {
 
   res.statusCode = statusCode
   res.end(message)
+}
+
+// Rejects a request that is not going to be sent to the remote server
+function rejectRequest (req, res, statusCode, message) {
+  destroyCustomBody(req)
+  sendError(res, statusCode, message)
+}
+
+// The proxy owns the custom streams given as "req.body": they are destroyed
+// when the remote request fails, so they must be when there is none (e.g: an
+// open file would be leaked otherwise).
+function destroyCustomBody (req) {
+  const body = req.body
+  if (body instanceof Stream && body !== req && typeof body.destroy === 'function') {
+    body.destroy()
+  }
 }
 
 function removeHeaders (headers, res) {
