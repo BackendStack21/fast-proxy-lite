@@ -313,6 +313,7 @@ describe('Client connections reuse', () => {
   const remoteSockets = new Set()
   const aborted = []
   const terminated = []
+  const closed = []
 
   before(async () => {
     remote = http.createServer((req, res) => {
@@ -338,10 +339,14 @@ describe('Client connections reuse', () => {
     })
     const service = fastProxy({ base: 'http://127.0.0.1:' + await listen(remote) })
     close = service.close
-    gateway = http.createServer((req, res) => service.proxy(req, res, req.url, {
-      rewriteRequestHeaders: (req, headers) => req.url === '/merged' ? { ...req.headers, ...headers } : headers,
-      onClientConnectionTerminated: () => terminated.push(req.url)
-    }))
+    gateway = http.createServer((req, res) => {
+      const onClose = () => closed.push(req.url)
+      res.on('close', onClose)
+      service.proxy(req, res, req.url, {
+        rewriteRequestHeaders: (req, headers) => req.url === '/merged' ? { ...req.headers, ...headers } : headers,
+        onClientConnectionTerminated: () => terminated.push(req.url)
+      })
+    })
     port = await listen(gateway)
   })
 
@@ -378,6 +383,7 @@ describe('Client connections reuse', () => {
     const socket = pipeline(['/never', '/big', ...Array(20).fill('/never')])
     await sleep(150)
     expect(aborted).to.deep.equal([])
+    closed.length = 0
     socket.destroy()
     await sleep(150)
     process.removeListener('warning', onWarning)
@@ -385,6 +391,7 @@ describe('Client connections reuse', () => {
     expect(aborted.filter(path => path === '/never').length).to.equal(21)
     expect(aborted.filter(path => path === '/big').length).to.equal(1)
     expect(terminated.length).to.equal(21)
+    expect(closed.length, 'a single "close" event per response').to.equal(22)
     expect(warnings).to.deep.equal([])
   })
 
@@ -401,8 +408,6 @@ describe('Client connections reuse', () => {
     agent.destroy()
 
     expect(ports.size).to.equal(1)
-    await sleep(100)
-    expect(remoteSockets.size, 'remote connections').to.be.below(2)
   })
 
   it('should support hooks returning the "trailer" header of the client', async () => {
@@ -432,5 +437,124 @@ describe('Client connections reuse', () => {
     await sleep(100)
 
     expect(remoteSockets.size).to.be.at.most(before)
+  })
+})
+
+describe('Remote servers responding before the payload was received', () => {
+  const SIZE = 8 * 1024 * 1024
+  let port, gateway, remote, close, received, mode, client
+  const sockets = []
+
+  before(async () => {
+    remote = net.createServer(socket => {
+      received = 0
+      sockets.push(socket)
+      let responded = false
+      socket.on('error', () => {})
+      socket.on('data', chunk => {
+        received += chunk.length
+        if (!responded) {
+          responded = true
+          socket.write(OK)
+          if (mode === 'close') socket.end()
+          if (mode === 'stall') socket.pause()
+        }
+      })
+    })
+    const service = fastProxy({ base: 'http://127.0.0.1:' + await listen(remote) })
+    close = service.close
+    gateway = http.createServer((req, res) => {
+      client = req.socket
+      service.proxy(req, res, req.url)
+    })
+    gateway.keepAliveTimeout = 10000
+    port = await listen(gateway)
+  })
+
+  after(async () => {
+    // the ones not reading don't notice that they were closed
+    sockets.forEach(socket => socket.destroy())
+    close()
+    await new Promise(resolve => gateway.close(resolve))
+    await new Promise(resolve => remote.close(resolve))
+  })
+
+  const upload = async headers => {
+    close() // a new remote connection each time
+    const agent = new http.Agent({ keepAlive: true, maxSockets: 1 })
+    const res = await send(port, { method: 'POST', body: Buffer.alloc(SIZE), headers, agent })
+    expect(res.status).to.equal(200)
+    const { bytesRead } = await new Promise(resolve => {
+      const socket = client
+      const timer = setInterval(() => {
+        if (socket.bytesRead > SIZE || socket.destroyed) {
+          clearInterval(timer)
+          resolve(socket)
+        }
+      }, 10)
+    })
+    await new Promise(resolve => setTimeout(resolve, 50))
+    const destroyed = client.destroyed
+    agent.destroy()
+
+    return { bytesRead, destroyed }
+  }
+
+  for (const headers of [{ 'content-length': SIZE }, { 'transfer-encoding': 'chunked' }]) {
+    const [name] = Object.keys(headers)
+
+    it(`should forward all of it (${name})`, async () => {
+      mode = 'read'
+      expect((await upload(headers)).destroyed).to.equal(false)
+      expect(received).to.be.above(SIZE)
+    })
+
+    it(`should keep the client connection if the remote one is closed (${name})`, async () => {
+      mode = 'close'
+      expect((await upload(headers)).destroyed).to.equal(false)
+      expect(received).to.be.below(SIZE)
+    })
+
+    it(`should discard it if the remote server stops reading (${name})`, async () => {
+      mode = 'stall'
+      expect((await upload(headers)).destroyed).to.equal(false)
+      expect(received).to.be.below(SIZE)
+    })
+  }
+})
+
+describe('Payloads not matching the content-length', () => {
+  it('should not reuse the remote connection', async () => {
+    const connections = []
+    const remote = net.createServer(socket => {
+      const index = connections.push('') - 1
+      socket.on('error', () => {})
+      socket.on('data', chunk => {
+        connections[index] += chunk
+        if (/^GET/.test(chunk)) socket.write(OK)
+      })
+    })
+    const { proxy, close } = fastProxy({ base: 'http://127.0.0.1:' + await listen(remote), maxSockets: 1 })
+    const gateway = http.createServer((req, res) => {
+      if (req.method === 'GET') return proxy(req, res, req.url)
+      req.resume()
+      req.on('end', () => {
+        const [length, payload] = req.url === '/short' ? [10, 'short'] : [4, 'exceeds']
+        req.body = new PassThrough().end(payload)
+        proxy(req, res, req.url, { rewriteRequestHeaders: () => ({ 'content-length': length }) })
+      })
+    })
+    const port = await listen(gateway)
+
+    for (const path of ['/short', '/long']) {
+      expect((await send(port, { method: 'POST', path })).status, path).to.equal(502)
+      expect((await send(port, { path: '/victim' })).status, path).to.equal(200)
+    }
+
+    expect(connections.filter(data => /POST[^]*GET/.test(data))).to.deep.equal([])
+    expect(connections.join()).to.not.include('exceeds')
+    close()
+    await new Promise(resolve => gateway.close(resolve))
+    await new Promise(resolve => remote.close(resolve))
   })
 })

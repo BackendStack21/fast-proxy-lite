@@ -172,7 +172,9 @@ The `content-length`/`transfer-encoding` headers of the forwarded request are al
 - The same applies to the headers returned by `rewriteRequestHeaders` (e.g. `{ ...req.headers, ...headers }`): framing headers are removed if there is no payload, a wrong `content-length` is replaced with the actual one, and it is dropped if `transfer-encoding` is returned too. `trailer` is always removed.
 - `content-encoding` is not forwarded when the payload was decoded by a body parser.
 
-If the remote server responds without reading the whole payload, the rest of it is read and discarded, so the client connection can be reused.
+The payload is still forwarded after the remote server responds. If it stops reading it for 1 second, or closes the connection, the rest of the payload is read and discarded, so the client connection can be reused.
+
+A payload stream that does not match its `content-length` (e.g: a middleware already read a part of it) fails with `502 Bad Gateway`, the remote connection is not reused.
 
 Custom streams are destroyed if the request is rejected or fails. They are not used by `GET` and `HEAD` requests. A stream that was already destroyed is rejected with `400 Bad Request`.
 

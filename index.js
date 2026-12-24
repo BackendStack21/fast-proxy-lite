@@ -399,23 +399,24 @@ function isClientGone (req, res) {
   return req.httpVersionMajor === 2 || res.destroyed === true || !req.socket || req.socket.destroyed
 }
 
-// Node.js does not emit "close" on the pipelined responses still waiting for
-// their turn when the client goes away: remote requests would not be aborted,
-// and remote responses would be held forever.
+// Node.js < 24 does not emit "close" on the pipelined responses still waiting
+// for their turn when the client goes away: remote requests would not be
+// aborted, and remote responses would be held forever.
 function closeWithSocket (socket, res) {
   let responses = queuedResponses.get(socket)
   if (responses === undefined) {
     responses = new Set()
     queuedResponses.set(socket, responses)
     // a single listener, regardless of the number of pipelined requests
-    socket.once('close', () => {
+    socket.once('close', () => setImmediate(() => {
+      // the ones closed by Node.js were already removed
       for (const res of responses) {
         if (!res.socket) {
           res.destroy()
           res.emit('close')
         }
       }
-    })
+    }))
   }
 
   responses.add(res)
