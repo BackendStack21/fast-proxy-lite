@@ -20,7 +20,7 @@ const send = (port, { method = 'GET', path = '/', headers, body, agent } = {}) =
   const req = http.request({ host: '127.0.0.1', port, method, path, headers, agent }, res => {
     let data = ''
     res.on('data', chunk => { data += chunk })
-    res.on('end', () => resolve({ status: res.statusCode, body: data }))
+    res.on('end', () => resolve({ status: res.statusCode, body: data, headers: res.headers }))
     res.on('error', reject)
   })
   req.setTimeout(2000, () => req.destroy(new Error('no response')))
@@ -53,6 +53,13 @@ describe('Framing: enforceFraming', () => {
     expect(enforceFraming({ 'content-length': '6' }, true, undefined, '6')).to.deep.equal(chunked)
     expect(enforceFraming({ 'content-length': 6 }, true, undefined, '6')).to.deep.equal(chunked)
     expect(enforceFraming({ 'content-length': '7' }, true, undefined, '6')).to.deep.equal({ 'content-length': '7' })
+  })
+
+  it('should support raw headers', () => {
+    const expected = { a: ['1', '2', '3'], b: '4', 'content-length': '7' }
+    expect(enforceFraming(['a', '1', 'a', '2', 'b', '4', 'Content-Length', '9', 'a', '3'], true, '7')).to.deep.equal(expected)
+    expect(enforceFraming([['a', '1'], ['a', '2'], ['b', '4'], ['content-length', '9'], ['a', '3']], true, '7')).to.deep.equal(expected)
+    expect(enforceFraming([], false, undefined)).to.deep.equal({})
   })
 
   it('should not forward trailer announcements', () => {
@@ -225,6 +232,10 @@ describe('Custom payload streams ownership', () => {
       req.on('end', () => {
         req.body = body = createBody()
         if (gone) res.destroy()
+        if (req.url === '/described') {
+          res.setHeader('content-length', 100)
+          res.setHeader('content-encoding', 'gzip')
+        }
         try {
           service.proxy(req, res, req.url, {
             rewriteRequestHeaders: (req, headers) => {
@@ -273,6 +284,15 @@ describe('Custom payload streams ownership', () => {
     expect(body.destroyed).to.equal(true)
   })
 
+  it('should not describe an error with the headers of a previous response', async () => {
+    createBody = () => new PassThrough().destroy()
+    const res = await send(port, { method: 'POST', path: '/described', agent: new http.Agent({ keepAlive: true, timeout: 100 }) })
+
+    expect([res.status, res.body]).to.deep.equal([400, 'Bad Request'])
+    expect(res.headers).to.include({ 'content-length': '11', connection: 'keep-alive' })
+    expect(res.headers).to.not.have.any.keys('content-encoding', 'transfer-encoding')
+  })
+
   it('should 400 instead of hanging when they were already destroyed', async () => {
     createBody = () => new PassThrough().destroy()
     const res = await send(port, { method: 'POST' })
@@ -284,7 +304,7 @@ describe('Custom payload streams ownership', () => {
     createBody = () => new PassThrough().end('payload')
     const res = await send(port, { method: 'POST' })
 
-    expect(res).to.deep.equal({ status: 200, body: 'ok' })
+    expect([res.status, res.body]).to.deep.equal([200, 'ok'])
   })
 })
 
@@ -375,7 +395,7 @@ describe('Client connections reuse', () => {
     for (let i = 0; i < 3; i++) {
       const res = await send(port, { method: 'POST', path: '/early', body: Buffer.alloc(16 * 1024 * 1024), agent })
 
-      expect(res).to.deep.equal({ status: 401, body: 'no' })
+      expect([res.status, res.body]).to.deep.equal([401, 'no'])
     }
     await sleep(50)
     agent.destroy()

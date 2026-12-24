@@ -207,7 +207,7 @@ The request is rejected with `400 Bad Request`, and nothing is sent to the remot
 | Any other failure, including invalid responses | `502 Bad Gateway` |
 | `rewriteHeaders`, `onResponse` or `onClientConnectionTerminated` threw | `500 Internal Server Error` |
 
-`GET`, `HEAD` and `OPTIONS` requests without a payload are sent again, once and through a new connection, when a reused keep-alive connection turns out to be closed by the remote server. Connections failing later than 500ms after the request was sent are not considered stale.
+`GET`, `HEAD` and `OPTIONS` requests without a payload are sent again, once and through a new connection, when a reused keep-alive connection turns out to be closed by the remote server. Connections failing later than 500ms after the request was sent are not considered stale. This requires Node.js >= 12.16 (`request.reusedSocket`).
 
 If the remote server fails after the response headers were sent to the client, the client connection (HTTP/2: the stream) is terminated so the response is not mistaken with a complete one.
 

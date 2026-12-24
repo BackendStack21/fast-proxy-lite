@@ -1208,7 +1208,7 @@ describe('Hardening: failing hooks', () => {
     expect(res.body).to.include('Internal Server Error')
     // the remote "content-length" (1MB) does not describe the error payload
     const head = res.data.slice(0, res.data.indexOf('\r\n\r\n')).toLowerCase()
-    expect(head).to.not.include('content-length')
+    expect(head.match(/content-length: \d+/g)).to.deep.equal(['content-length: 21'])
     expect(head).to.not.include('x-remote')
     expect(head).to.not.include('cache-control')
   })

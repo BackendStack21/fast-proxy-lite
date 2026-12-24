@@ -435,6 +435,15 @@ function sendError (res, statusCode, message) {
     return
   }
 
+  // Headers can be set already, e.g: by a previous call for the same response.
+  // Node.js does not frame responses with an unknown length once these headers
+  // were removed, hence the explicit "content-length".
+  for (const name of ['transfer-encoding', 'content-encoding']) {
+    if (res.hasHeader(name)) {
+      res.removeHeader(name)
+    }
+  }
+  res.setHeader('content-length', message ? Buffer.byteLength(message) : 0)
   res.statusCode = statusCode
   res.end(message)
 }
