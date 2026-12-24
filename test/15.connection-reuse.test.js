@@ -48,6 +48,17 @@ describe('Framing: enforceFraming', () => {
     expect(enforceFraming({ 'content-length': 6 }, true, undefined)).to.deep.equal({ 'content-length': 6 })
   })
 
+  it('should not use the client content-length for other payloads', () => {
+    const chunked = { 'transfer-encoding': 'chunked' }
+    expect(enforceFraming({ 'content-length': '6' }, true, undefined, '6')).to.deep.equal(chunked)
+    expect(enforceFraming({ 'content-length': 6 }, true, undefined, '6')).to.deep.equal(chunked)
+    expect(enforceFraming({ 'content-length': '7' }, true, undefined, '6')).to.deep.equal({ 'content-length': '7' })
+  })
+
+  it('should not forward trailer announcements', () => {
+    expect(enforceFraming({ Trailer: 'x', a: '1' }, false, undefined)).to.deep.equal({ a: '1' })
+  })
+
   it('should never send both headers, nor codings that are not applied', () => {
     const chunked = { 'transfer-encoding': 'chunked' }
     expect(enforceFraming({ 'Transfer-Encoding': 'gzip', 'content-length': '5' }, true, '5')).to.deep.equal(chunked)
@@ -120,6 +131,7 @@ describe('Stale keep-alive connections', () => {
   let received = []
   // number of requests served by a connection before it is dropped
   let served = 1
+  let delay = 0
 
   before(async () => {
     remote = net.createServer(socket => {
@@ -128,7 +140,7 @@ describe('Stale keep-alive connections', () => {
       socket.on('error', () => {})
       socket.on('data', chunk => {
         received.push(chunk.toString().split(' ')[0])
-        if (++count > served) return socket.destroy()
+        if (++count > served) return setTimeout(() => socket.destroy(), delay)
         socket.write(OK)
       })
     })
@@ -144,6 +156,7 @@ describe('Stale keep-alive connections', () => {
     connections = 0
     received = []
     served = 1
+    delay = 0
   })
 
   after(async () => {
@@ -166,6 +179,25 @@ describe('Stale keep-alive connections', () => {
 
     expect(res.status).to.equal(504)
     expect(received).to.deep.equal(['GET', 'DELETE'])
+  })
+
+  it('should not send again requests that the remote server was processing', async () => {
+    await send(port)
+    delay = 700
+    const res = await send(port)
+
+    expect(res.status).to.equal(504)
+    expect(received).to.deep.equal(['GET', 'GET'])
+  })
+
+  it('should not send again requests aborted by close()', async () => {
+    await send(port)
+    delay = 300
+    const pending = send(port)
+    setTimeout(close, 50)
+
+    expect((await pending).status).to.equal(504)
+    expect(received).to.deep.equal(['GET', 'GET'])
   })
 
   it('should not send again requests failing on a new connection', async () => {
@@ -193,9 +225,17 @@ describe('Custom payload streams ownership', () => {
       req.on('end', () => {
         req.body = body = createBody()
         if (gone) res.destroy()
-        service.proxy(req, res, req.url, {
-          rewriteRequestHeaders: (req, headers) => req.url === '/invalid' ? { ...headers, 'x-a': '\n' } : headers
-        })
+        try {
+          service.proxy(req, res, req.url, {
+            rewriteRequestHeaders: (req, headers) => {
+              if (req.url === '/throws') throw new Error('hook')
+              return req.url === '/invalid' ? { ...headers, 'x-a': '\n' } : headers
+            }
+          })
+        } catch (err) {
+          res.statusCode = 500
+          res.end()
+        }
       })
     })
     port = await listen(gateway)
@@ -225,6 +265,14 @@ describe('Custom payload streams ownership', () => {
     expect(body.destroyed).to.equal(true)
   })
 
+  it('should destroy them when rewriteRequestHeaders throws', async () => {
+    createBody = () => new PassThrough()
+    const res = await send(port, { method: 'POST', path: '/throws' })
+
+    expect(res.status).to.equal(500)
+    expect(body.destroyed).to.equal(true)
+  })
+
   it('should 400 instead of hanging when they were already destroyed', async () => {
     createBody = () => new PassThrough().destroy()
     const res = await send(port, { method: 'POST' })
@@ -237,5 +285,131 @@ describe('Custom payload streams ownership', () => {
     const res = await send(port, { method: 'POST' })
 
     expect(res).to.deep.equal({ status: 200, body: 'ok' })
+  })
+})
+
+describe('Client connections reuse', () => {
+  let port, gateway, remote, close
+  const remoteSockets = new Set()
+  const aborted = []
+  const terminated = []
+
+  before(async () => {
+    remote = http.createServer((req, res) => {
+      if (req.url === '/early') {
+        // responds without reading the payload
+        res.writeHead(401, { 'content-length': 2 })
+        return res.end('no')
+      }
+      if (req.url === '/never') {
+        res.on('close', () => aborted.push(req.url))
+        return
+      }
+      if (req.url === '/big') {
+        res.on('close', () => aborted.push(req.url))
+        return res.end(Buffer.alloc(8 * 1024 * 1024))
+      }
+      setTimeout(() => res.end(req.method + req.url), req.url === '/slow' ? 50 : 0)
+    })
+    remote.on('connection', socket => {
+      remoteSockets.add(socket)
+      socket.on('close', () => remoteSockets.delete(socket))
+    })
+    const service = fastProxy({ base: 'http://127.0.0.1:' + await listen(remote) })
+    close = service.close
+    gateway = http.createServer((req, res) => service.proxy(req, res, req.url, {
+      rewriteRequestHeaders: (req, headers) => req.url === '/merged' ? { ...req.headers, ...headers } : headers,
+      onClientConnectionTerminated: () => terminated.push(req.url)
+    }))
+    port = await listen(gateway)
+  })
+
+  after(async () => {
+    close()
+    await new Promise(resolve => gateway.close(resolve))
+    await new Promise(resolve => remote.close(resolve))
+  })
+
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+  const pipeline = paths => {
+    const socket = net.connect(port, '127.0.0.1')
+    socket.on('error', () => {})
+    socket.write(paths.map(path => `GET ${path} HTTP/1.1\r\nHost: a\r\n\r\n`).join(''))
+
+    return socket
+  }
+
+  it('should respond to pipelined requests, in order', async () => {
+    const socket = pipeline(['/slow', '/b', '/c'])
+    let data = ''
+    socket.on('data', chunk => { data += chunk })
+    await sleep(200)
+    socket.destroy()
+
+    expect(data.match(/GET\/[a-z]+/g)).to.deep.equal(['GET/slow', 'GET/b', 'GET/c'])
+  })
+
+  it('should abort pipelined requests when the client goes away', async () => {
+    const warnings = []
+    const onWarning = warning => warnings.push(warning.message)
+    process.on('warning', onWarning)
+    // "/never" keeps the other ones waiting: with and without a remote response
+    const socket = pipeline(['/never', '/big', ...Array(20).fill('/never')])
+    await sleep(150)
+    expect(aborted).to.deep.equal([])
+    socket.destroy()
+    await sleep(150)
+    process.removeListener('warning', onWarning)
+
+    expect(aborted.filter(path => path === '/never').length).to.equal(21)
+    expect(aborted.filter(path => path === '/big').length).to.equal(1)
+    expect(terminated.length).to.equal(21)
+    expect(warnings).to.deep.equal([])
+  })
+
+  it('should discard the payload not read by the remote server', async () => {
+    const agent = new http.Agent({ keepAlive: true, maxSockets: 1 })
+    const ports = new Set()
+    agent.on('free', socket => ports.add(socket.localPort))
+    for (let i = 0; i < 3; i++) {
+      const res = await send(port, { method: 'POST', path: '/early', body: Buffer.alloc(16 * 1024 * 1024), agent })
+
+      expect(res).to.deep.equal({ status: 401, body: 'no' })
+    }
+    await sleep(50)
+    agent.destroy()
+
+    expect(ports.size).to.equal(1)
+    await sleep(100)
+    expect(remoteSockets.size, 'remote connections').to.be.below(2)
+  })
+
+  it('should support hooks returning the "trailer" header of the client', async () => {
+    const before = remoteSockets.size
+    const socket = net.connect(port, '127.0.0.1')
+    let data = ''
+    socket.on('data', chunk => { data += chunk })
+    // the http client of Node.js refuses to send them
+    socket.write('GET /merged HTTP/1.1\r\nHost: a\r\nTrailer: x\r\n\r\n')
+    await sleep(50)
+    socket.write('POST /merged HTTP/1.1\r\nHost: a\r\nTrailer: x\r\nContent-Length: 5\r\n\r\nhello')
+    await sleep(100)
+    socket.destroy()
+
+    expect(data).to.include('GET/merged').and.to.include('POST/merged')
+    expect(remoteSockets.size).to.be.at.most(before + 1)
+  })
+
+  it('should release the remote connection when such payload is never completed', async () => {
+    const before = remoteSockets.size
+    const socket = net.connect(port, '127.0.0.1')
+    socket.on('error', () => {})
+    socket.write('POST /early HTTP/1.1\r\nHost: a\r\nContent-Length: 100000000\r\n\r\n')
+    socket.write(Buffer.alloc(8 * 1024 * 1024))
+    await sleep(150)
+    socket.destroy()
+    await sleep(100)
+
+    expect(remoteSockets.size).to.be.at.most(before)
   })
 })

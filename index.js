@@ -23,6 +23,9 @@ const { createError } = buildRequest
 const LOWER_CASE = /[a-z]/
 const NGHTTP2_INTERNAL_ERROR = 0x02
 
+// client socket -> pipelined responses waiting for their turn
+const queuedResponses = new WeakMap()
+
 function fastProxy (opts = {}) {
   const { request, close } = buildRequest({
     ...opts
@@ -42,7 +45,7 @@ function fastProxy (opts = {}) {
       const rewriteHeaders = opts.rewriteHeaders || rewriteHeadersNoOp
       const rewriteRequestHeaders = opts.rewriteRequestHeaders || rewriteRequestHeadersNoOp
 
-      if (isClientGone(res)) {
+      if (isClientGone(req, res)) {
         // nobody is waiting for a response, e.g: the client went away while
         // asynchronous middlewares were running. The 'close' event was
         // already emitted, the remote request could not be aborted later on.
@@ -172,11 +175,15 @@ function fastProxy (opts = {}) {
         // desynchronize the remote connection: the next request sent through it,
         // most likely from another client, would be parsed as payload.
         const contentLength = headers['content-length'] // the hook can alter it
-        headers = enforceFraming(
-          rewriteRequestHeaders(req, headers) || headers,
-          streaming,
-          contentLength
-        )
+        const clientContentLength = reqHeaders['content-length']
+        try {
+          headers = rewriteRequestHeaders(req, headers) || headers
+        } catch (err) {
+          destroyCustomBody(req)
+
+          throw err
+        }
+        headers = enforceFraming(headers, streaming, contentLength, clientContentLength)
       }
 
       const reqParams = {
@@ -186,6 +193,10 @@ function fastProxy (opts = {}) {
         headers,
         body,
         request: reqOpts
+      }
+
+      if (!res.socket) {
+        closeWithSocket(req.socket, res)
       }
 
       let settled = false
@@ -198,7 +209,7 @@ function fastProxy (opts = {}) {
           let copiedHeaders = null
 
           try {
-            if (isClientGone(res)) {
+            if (isClientGone(req, res)) {
               try {
                 onClientConnectionTerminated(res, err, response)
               } finally {
@@ -272,7 +283,7 @@ function fastProxy (opts = {}) {
             if (response && response.stream && !response.stream.destroyed) {
               response.stream.destroy()
             }
-            if (!isClientGone(res)) {
+            if (!isClientGone(req, res)) {
               if (copiedHeaders !== null) {
                 // The remote headers describe the remote payload, not the error
                 // sent here: a stale "content-length" would desynchronize the
@@ -375,8 +386,40 @@ function resetHttp2StreamOnFailure (stream, res) {
   stream.once('error', reset)
 }
 
-function isClientGone (res) {
-  return !res.socket || res.socket.destroyed || res.writableEnded
+function isClientGone (req, res) {
+  if (res.writableEnded) {
+    return true
+  }
+  if (res.socket) {
+    return res.socket.destroyed
+  }
+
+  // HTTP/1.1 pipelining: a response has no socket until the previous ones are
+  // sent, the client is still waiting for it
+  return req.httpVersionMajor === 2 || res.destroyed === true || !req.socket || req.socket.destroyed
+}
+
+// Node.js does not emit "close" on the pipelined responses still waiting for
+// their turn when the client goes away: remote requests would not be aborted,
+// and remote responses would be held forever.
+function closeWithSocket (socket, res) {
+  let responses = queuedResponses.get(socket)
+  if (responses === undefined) {
+    responses = new Set()
+    queuedResponses.set(socket, responses)
+    // a single listener, regardless of the number of pipelined requests
+    socket.once('close', () => {
+      for (const res of responses) {
+        if (!res.socket) {
+          res.destroy()
+          res.emit('close')
+        }
+      }
+    })
+  }
+
+  responses.add(res)
+  res.once('close', () => responses.delete(res))
 }
 
 function isValidStatusCode (statusCode) {

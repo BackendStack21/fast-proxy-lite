@@ -168,11 +168,13 @@ Replaces the original querystring of the request with what is specified. Accepts
 > An empty object (`{}`) on a request whose payload was not consumed is considered as "not parsed" (this is what `body-parser` assigns for content types it does not handle), the request stream is forwarded instead.
 
 The `content-length`/`transfer-encoding` headers of the forwarded request are always (re)defined by the proxy, they are never copied blindly from the client request:
-- A custom `Stream` is never framed using the `content-length` of the client request, as it does not describe it (e.g: a decompressed payload). If its length is known, `rewriteRequestHeaders` can replace `transfer-encoding` with `content-length`.
-- The same applies to the headers returned by `rewriteRequestHeaders` (e.g. `{ ...req.headers, ...headers }`): framing headers are removed if there is no payload, a wrong `content-length` is replaced with the actual one, and it is dropped if `transfer-encoding` is returned too.
+- A custom `Stream` is never framed using the `content-length` of the client request, as it does not describe it (e.g: a decompressed payload). If its length is known, `rewriteRequestHeaders` can replace `transfer-encoding` with `content-length` (the value of the client request is ignored).
+- The same applies to the headers returned by `rewriteRequestHeaders` (e.g. `{ ...req.headers, ...headers }`): framing headers are removed if there is no payload, a wrong `content-length` is replaced with the actual one, and it is dropped if `transfer-encoding` is returned too. `trailer` is always removed.
 - `content-encoding` is not forwarded when the payload was decoded by a body parser.
 
-Custom streams are destroyed if the request is rejected or fails. A stream that was already destroyed is rejected with `400 Bad Request`.
+If the remote server responds without reading the whole payload, the rest of it is read and discarded, so the client connection can be reused.
+
+Custom streams are destroyed if the request is rejected or fails. They are not used by `GET` and `HEAD` requests. A stream that was already destroyed is rejected with `400 Bad Request`.
 
 A `req.body` that can't be serialized (cyclic structures, `BigInt` values...) is rejected with `400 Bad Request`.
 
@@ -205,7 +207,7 @@ The request is rejected with `400 Bad Request`, and nothing is sent to the remot
 | Any other failure, including invalid responses | `502 Bad Gateway` |
 | `rewriteHeaders`, `onResponse` or `onClientConnectionTerminated` threw | `500 Internal Server Error` |
 
-`GET`, `HEAD` and `OPTIONS` requests without a payload are sent again (3 times at most) when a reused keep-alive connection turns out to be closed by the remote server.
+`GET`, `HEAD` and `OPTIONS` requests without a payload are sent again, once and through a new connection, when a reused keep-alive connection turns out to be closed by the remote server. Connections failing later than 500ms after the request was sent are not considered stale.
 
 If the remote server fails after the response headers were sent to the client, the client connection (HTTP/2: the stream) is terminated so the response is not mistaken with a complete one.
 
