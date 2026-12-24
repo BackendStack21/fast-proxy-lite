@@ -309,6 +309,7 @@ describe('Client connections reuse', () => {
         res.on('close', () => aborted.push(req.url))
         return res.end(Buffer.alloc(8 * 1024 * 1024))
       }
+      res.setHeader('content-type', 'text/plain')
       setTimeout(() => res.end(req.method + req.url), req.url === '/slow' ? 50 : 0)
     })
     remote.on('connection', socket => {
