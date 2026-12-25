@@ -136,6 +136,7 @@ if (!res.socket || res.socket.destroyed || res.writableEnded) {
 ##### rewriteRequestHeaders(req, headers)
 Called to rewrite the headers of the request, before them being sent to the downstream server. 
 It must return the new headers object.
+> When the remote server is `https:`, Node.js verifies its certificate using the `host` header. If you forward the original `host` of the client (`x-forwarded-host`), the client decides which host name is verified: set `request: { servername: 'remote.host.name' }` too.
 
 ##### rewriteHeaders(headers)
 Called to rewrite the headers of the response, before them being copied
@@ -167,9 +168,15 @@ Replaces the original querystring of the request with what is specified. Accepts
 > An empty object (`{}`) on a request whose payload was not consumed is considered as "not parsed" (this is what `body-parser` assigns for content types it does not handle), the request stream is forwarded instead.
 
 The `content-length`/`transfer-encoding` headers of the forwarded request are always (re)defined by the proxy, they are never copied blindly from the client request:
-- A custom `Stream` is never framed using the `content-length` of the client request, as it does not describe it (e.g: a decompressed payload). If its length is known, `rewriteRequestHeaders` can replace `transfer-encoding` with `content-length`.
-- If `rewriteRequestHeaders` returns both headers, `content-length` is dropped.
+- A custom `Stream` is never framed using the `content-length` of the client request, as it does not describe it (e.g: a decompressed payload). If its length is known, `rewriteRequestHeaders` can replace `transfer-encoding` with `content-length` (the value of the client request is ignored).
+- The same applies to the headers returned by `rewriteRequestHeaders` (e.g. `{ ...req.headers, ...headers }`): framing headers are removed if there is no payload, a wrong `content-length` is replaced with the actual one, and it is dropped if `transfer-encoding` is returned too. `trailer` is always removed.
 - `content-encoding` is not forwarded when the payload was decoded by a body parser.
+
+The payload is still forwarded after the remote server responds. If it stops reading it for 1 second, or closes the connection, the rest of the payload is read and discarded, so the client connection can be reused.
+
+A payload stream that does not match its `content-length` (e.g: a middleware already read a part of it) fails with `502 Bad Gateway`, the remote connection is not reused.
+
+Custom streams are destroyed if the request is rejected or fails. They are not used by `GET` and `HEAD` requests. A stream that was already destroyed is rejected with `400 Bad Request`.
 
 A `req.body` that can't be serialized (cyclic structures, `BigInt` values...) is rejected with `400 Bad Request`.
 
@@ -201,6 +208,8 @@ The request is rejected with `400 Bad Request`, and nothing is sent to the remot
 | Remote server timeout or connection reset (`ETIMEDOUT`, `ECONNRESET`) | `504 Gateway Timeout` |
 | Any other failure, including invalid responses | `502 Bad Gateway` |
 | `rewriteHeaders`, `onResponse` or `onClientConnectionTerminated` threw | `500 Internal Server Error` |
+
+`GET`, `HEAD` and `OPTIONS` requests without a payload are sent again, once and through a new connection, when a reused keep-alive connection turns out to be closed by the remote server. Connections failing later than 500ms after the request was sent are not considered stale. This requires Node.js >= 12.16 (`request.reusedSocket`).
 
 If the remote server fails after the response headers were sent to the client, the client connection (HTTP/2: the stream) is terminated so the response is not mistaken with a complete one.
 

@@ -46,6 +46,7 @@
     "supertest": "^6.3.4"
   },
   "dependencies": {
+    "end-of-stream": "^1.4.1",
     "pump": "^3.0.0",
     "tiny-lru": "^8.0.2"
   }
